@@ -1,0 +1,21 @@
+services:
+  web:
+    build: .
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+      - ./config.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:8000:8000"   # put nginx (deploy/nginx.conf) in front, or change to "8000:8000"
+    restart: unless-stopped
+
+  # One-shot pipeline. Run with:  docker compose run --rm fetch
+  # (resumable: run it again after an interruption and it continues where it stopped)
+  fetch:
+    build: .
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+      - ./config.yaml:/app/config.yaml:ro
+    command: ["python", "-m", "tradescope", "run"]
+    profiles: ["tools"]

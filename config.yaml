@@ -1,0 +1,72 @@
+# Target wallet and study window.
+wallet: haqq6qnVBCZt97amh9VUFZRFCkD6NJxoYifacCuqqqq
+days: 7
+# Optional fixed end of the window (ISO-8601 UTC, e.g. "2026-12-12T00:00:00Z").
+# Empty = "now" at the first fetch. The resolved window is frozen in the database
+# so a resumed fetch keeps the same 7 days.
+end: ""
+
+helius:
+  # Parallel requests in flight and a ceiling on requests per second.
+  # Lower these if you see constant 429s on your plan.
+  concurrency: 8
+  max_rps: 15
+  page_size: 100
+  # The wallet window is split into slices that page in parallel.
+  wallet_slice_minutes: 180
+  # Each token window is split into slices of this size that page in parallel.
+  token_slice_minutes: 10
+  # Hard cap of pages per token slice (100 tx per page). Marks the slice truncated.
+  max_pages_per_slice: 300
+
+market:
+  # Fetch every transaction of a traded token from this long before the trader's first
+  # trade in a session until this long after the last one.
+  pre_seconds: 600
+  post_seconds: 600
+  # If the token was created less than this long before the first trade, start the
+  # window at creation instead (gives true launch history and true ATH).
+  from_creation_if_younger_than: 3600
+  # Trader trades on one token further apart than this start a new session/window.
+  session_gap_seconds: 1800
+
+features:
+  lookbacks: [5, 15, 30, 60, 120, 300]
+  forwards: [5, 15, 30, 60, 120, 300]
+  # A buy at least this large (SOL) counts as a "big buy" trigger before an entry.
+  big_trade_sol: 1.0
+
+# Default rule thresholds for entry/exit labels. The Strategy page lets you change
+# these live in the browser; these are only the server-side defaults.
+labels:
+  window: 60            # lookback seconds used for the entry label
+  snipe_age: 20         # token age (s) under which an entry is a launch snipe
+  near_high: 0.97       # price within this fraction of the window high = "at highs"
+  breakout_change: 0.15 # +15% over the window and at highs = breakout
+  momentum_change: 0.05 # +5% and at highs = momentum
+  dip_depth: 0.12       # fell 12%+ from the window high = dip
+  bounce_min: 0.05      # rebounded 5%+ from the low after the high = bounce
+  # exits
+  take_profit: 0.10     # sold at +10% or more while near the post-entry peak
+  stop_loss: 0.10       # sold at -10% or worse
+  trail_from_peak: 0.10 # sold after giving back 10%+ from the post-entry peak
+  pressure_window: 5    # seconds of flow checked before a sell
+  pressure_ratio: 2.0   # other sells >= 2x other buys in that window = sell pressure
+
+# Quote assets. Any token delta against one of these is a trade priced in it.
+quotes:
+  So11111111111111111111111111111111111111112: {symbol: SOL, decimals: 9, ref: SOL}
+  EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: {symbol: USDC, decimals: 6, ref: USD}
+  Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: {symbol: USDT, decimals: 6, ref: USD}
+  USD1ttGY1N17NEEHLmELoaybftRBUSErhqYiQzvEmuB: {symbol: USD1, decimals: 6, ref: USD}
+  3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh: {symbol: WBTC, decimals: 8, ref: BTC}
+  cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij: {symbol: cbBTC, decimals: 8, ref: BTC}
+
+prices:
+  # 1-minute closes used to convert USD/BTC quotes to SOL and SOL to USD.
+  sources:
+    - https://api.binance.com
+    - https://api.binance.us
+  # Used only if every source fails.
+  fallback_sol_usd: 140
+  fallback_btc_usd: 95000

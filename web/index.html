@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tradescope</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">tradescope <span id="wallet" class="mono muted"></span></div>
+  <nav>
+    <a href="#/overview" data-nav="overview">Overview</a>
+    <a href="#/tokens" data-nav="tokens">Tokens</a>
+    <a href="#/trades" data-nav="trades">Trades</a>
+    <a href="#/strategy" data-nav="strategy">Strategy</a>
+  </nav>
+  <div class="muted small" id="window"></div>
+</header>
+<main id="view"><div class="loading">Loading…</div></main>
+<div id="tip" class="tip" hidden></div>
+<script src="/static/vendor/lightweight-charts.js"></script>
+<script src="/static/charts.js"></script>
+<script src="/static/app.js"></script>
+<script src="/static/token.js"></script>
+<script src="/static/strategy.js"></script>
+</body>
+</html>
