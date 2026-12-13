@@ -107,6 +107,21 @@ and in other tokens (e.g. `SPCX…`).
   `ref: FIXED_USD, usd: <price>`.
 - Positions with a trade that can't be priced are marked `unpriced` and left out of PnL.
 
+## Large wallets
+
+The UI is built for hundreds of thousands of trader trades:
+
+- Tables (Tokens, Trades) are sorted, filtered and paged on the server.
+- Overview charts and the event study are computed on the server over every position.
+- The Strategy page loads entries and exit triggers once (gzipped, about 4 MB at 22k positions; sampled
+  above 40k each). Its scatter plot shows at most 4,000 dots.
+- The API loads a compact column copy of the analysis at startup (about 15 s and 250 MB of RAM at 350k trader
+  trades). It reloads it automatically after `analyze` runs again.
+
+**Tokens without a complete market tape** still count toward P&L, hold times, sizes and timing. They get no
+market indicators or entry/exit labels, because the only "market" for them would be the trader's own trades.
+You can stop the market fetch early: the tokens fetched so far are a sample, and `analyze` labels only those.
+
 ## Cost and size
 
 The wallet makes roughly 20 transactions a minute at peak, so 7 days can be 100k+

@@ -107,3 +107,5 @@ svg .zero { stroke: #555; }
 
 .feat .tw { overflow-x: auto; }
 .feat .tw th { position: static; }
+.pager { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+button:disabled { opacity: .4; cursor: default; }

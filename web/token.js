@@ -34,6 +34,7 @@ route("token", async (view, parts, query) => {
       <a href="https://pump.fun/coin/${mint}" target="_blank" rel="noopener">pump.fun</a>
       <a href="/api/export/tape.csv?mint=${mint}">tape CSV</a>
       ${tok.truncated ? '<span class="badge">tape truncated</span>' : ""}
+      ${tok.fetch_done ? "" : '<span class="badge" title="only the trader\'s own trades are shown; no market context or labels">no market tape</span>'}
       <span class="muted small">created ${fmtTime(tok.created_ts)} · ${N} tape trades</span>
     </div>
     <div class="controls">

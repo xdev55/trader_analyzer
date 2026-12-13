@@ -32,19 +32,30 @@ const FEATURES = [
 ];
 const featFmt = (k) => ((FEATURES.find((f) => f[0] === k) || [])[2] === "pct" ? (v) => fmtPct(v) : fmtShort);
 
+/** Columnar {cols:{k:[...]}} -> row objects; mint/symbol resolved from the shared lists. */
+function toRows(group, mints, symbols) {
+  const c = group.cols, keys = Object.keys(c), n = group.n, out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const o = {};
+    for (const k of keys) o[k] = c[k][i];
+    o.mint = mints[o.m]; o.symbol = symbols[o.m];
+    out[i] = o;
+  }
+  return out;
+}
+
 route("strategy", async (view) => {
-  const [trades, positions, paths] = await Promise.all([api("/api/trades"), api("/api/positions"), api("/api/paths")]);
+  const D = await api("/api/strategy");
   const L = App.labels;
-  const posBy = Object.fromEntries(positions.map((p) => [p.id, p]));
-  const entries = trades.filter((t) => t.side === "buy" && t.entry_label && !t.scale_in);
-  const firstSell = {};
-  trades.forEach((t) => { if (t.side === "sell" && t.position_id != null && t.since_entry_s != null && !firstSell[t.position_id]) firstSell[t.position_id] = t; });
-  const exits = Object.values(firstSell);
-  const outcome = (t) => { const p = posBy[t.position_id]; return p && p.pnl_sol != null ? (p.pnl_sol > 0 ? "win" : "loss") : null; };
+  const entries = toRows(D.entries, D.mints, D.symbols);
+  const exits = toRows(D.exits, D.mints, D.symbols);
+  const outcome = (t) => (t.win == null ? null : t.win ? "win" : "loss");
+  const sampleNote = (g, name) => (g.n < g.total ? `${g.n.toLocaleString()} randomly sampled of ${g.total.toLocaleString()} ${name}` : `${g.total.toLocaleString()} ${name}`);
 
   view.innerHTML = `
     <div class="card"><h3>Label rules</h3>
-      <div class="desc">Change a threshold and every chart on this page re-labels instantly. Server defaults come from <span class="mono">config.yaml → labels</span>.</div>
+      <div class="desc">Change a threshold and every chart on this page re-labels instantly. Server defaults come from <span class="mono">config.yaml → labels</span>.
+        Covers tokens with a complete market tape: ${sampleNote(D.entries, "entries")}, ${sampleNote(D.exits, "exit triggers")}.</div>
       <div class="thresholds" id="thr"></div>
       <div class="controls"><button id="thr-reset">reset to defaults</button><span class="muted small" id="thr-json"></span></div>
     </div>
@@ -57,7 +68,7 @@ route("strategy", async (view) => {
         <label>split by <select id="ev-group"><option value="all">all (median + IQR band)</option><option value="label">label (top 4)</option><option value="outcome">win vs loss</option></select></label>
         <span class="muted small" id="ev-n"></span>
       </div>
-      <div class="desc">Price relative to the last price before the trade, sampled every 5s. Shape left of the line = what it buys/sells into: falling = dip, falling then rising = dip+bounce, rising to highs = breakout/momentum.</div>
+      <div class="desc">Price relative to the last price before the trade, sampled every 5s, over every position with a market tape (computed on the server). Shape left of the line = what it buys/sells into: falling = dip, falling then rising = dip+bounce, rising to highs = breakout/momentum.</div>
       <div class="chart-legend" id="ev-legend"></div>
       <div id="ev-price"></div>
       <h3 style="margin-top:12px">Others' flow per 5s (mean SOL) — buys up, sells down</h3>
@@ -77,7 +88,7 @@ route("strategy", async (view) => {
         <div class="controls"><label>x <select id="sx-x">${FEATURES.map((f) => `<option value="${f[0]}" ${f[0] === "chg_60" ? "selected" : ""}>${f[1]}</option>`).join("")}</select></label>
         <label>y <select id="sx-y">${FEATURES.map((f) => `<option value="${f[0]}" ${f[0] === "rebound_15" ? "selected" : ""}>${f[1]}</option>`).join("")}</select></label>
         <label>at <select id="sx-k"><option value="entry">entries</option><option value="exit">exit triggers</option></select></label></div>
-        <div class="chart-legend"><span><span class="sw" style="background:var(--s1)"></span>win</span><span><span class="sw" style="background:var(--s2)"></span>loss</span><span class="muted">click a dot to open it · axes clipped to p1–p99</span></div>
+        <div class="chart-legend"><span><span class="sw" style="background:var(--s1)"></span>win</span><span><span class="sw" style="background:var(--s2)"></span>loss</span><span class="muted" id="sx-note"></span></div>
         <div id="sx"></div>
       </div>
     </div>`;
@@ -87,14 +98,15 @@ route("strategy", async (view) => {
   thr.innerHTML = THRESHOLDS.map(([k, label, stepv, kind, opts]) => kind === "sel"
     ? `<label>${label}<select data-k="${k}">${opts.map((o) => `<option ${+L[k] === o ? "selected" : ""}>${o}</option>`).join("")}</select></label>`
     : `<label>${label}<input type="number" data-k="${k}" step="${stepv}" value="${L[k]}"></label>`).join("");
-  thr.querySelectorAll("[data-k]").forEach((i) => i.addEventListener("input", () => { L[i.dataset.k] = +i.value; relabel(); }));
+  const eventLater = debounce(() => eventStudy(), 400);
+  thr.querySelectorAll("[data-k]").forEach((i) => i.addEventListener("input", () => { L[i.dataset.k] = +i.value; relabel(); eventLater(); }));
   $("#thr-reset").addEventListener("click", async () => { const s = await api("/api/summary"); Object.assign(L, s.labels); render(); });
 
   function relabel() {
     entries.forEach((t) => (t._lab = entryLabel(t, L)));
     exits.forEach((t) => (t._lab = exitLabel(t, L)));
     $("#thr-json").textContent = "labels: " + JSON.stringify(L);
-    scorecards(); eventStudy(); profile();
+    scorecards(); profile();
   }
 
   function scorecards() {
@@ -102,45 +114,33 @@ route("strategy", async (view) => {
       const total = rows.length || 1;
       return `<table><thead><tr><th class="l">label</th><th>n</th><th>share</th><th>win rate</th><th>PnL SOL</th><th>median PnL</th><th>median hold</th><th>+30s after</th></tr></thead><tbody>${order.map((l) => {
         const g = rows.filter((t) => t._lab === l);
-        const ps = g.map((t) => posBy[t.position_id]).filter((p) => p && p.pnl_sol != null);
-        const wr = ps.length ? ps.filter((p) => p.pnl_sol > 0).length / ps.length : null;
-        const pnl = ps.reduce((a, p) => a + p.pnl_sol, 0);
-        return `<tr title="${esc(LABEL_HELP[l])}"><td class="l"><span class="sw" style="background:${lc(l)}"></span>${l}</td><td>${g.length}</td><td>${((g.length / total) * 100).toFixed(0)}%</td>
+        const ps = g.filter((t) => t.pnl_sol != null);
+        const wr = ps.length ? ps.filter((t) => t.pnl_sol > 0).length / ps.length : null;
+        const pnl = ps.reduce((a, t) => a + t.pnl_sol, 0);
+        return `<tr title="${esc(LABEL_HELP[l])}"><td class="l"><span class="sw" style="background:${lc(l)}"></span>${l}</td><td>${g.length.toLocaleString()}</td><td>${((g.length / total) * 100).toFixed(0)}%</td>
           <td>${wr == null ? "–" : (wr * 100).toFixed(0) + "%"}</td><td class="${signCls(pnl)}">${fmtShort(pnl)}</td>
-          <td>${fmtPct(median(ps.map((p) => p.pnl_pct)))}</td><td>${fmtDur(median(ps.map((p) => p.hold_s)))}</td><td>${fmtPct(median(g.map((t) => t.f_chg_30)))}</td></tr>`;
+          <td>${fmtPct(median(ps.map((t) => t.pnl_pct)))}</td><td>${fmtDur(median(ps.map((t) => t.hold_s)))}</td><td>${fmtPct(median(g.map((t) => t.f_chg_30)))}</td></tr>`;
       }).join("")}</tbody></table>`;
     };
     $("#sc-entry").innerHTML = table(entries, ENTRY_LABELS);
     $("#sc-exit").innerHTML = table(exits, EXIT_LABELS);
   }
 
-  // ---- event study
-  const byId = Object.fromEntries(trades.map((t) => [t.id, t]));
-  const xs = []; for (let o = -paths.span; o <= paths.span; o += paths.step) xs.push(o);
-  const fx = xs.slice(0, -1);
-  function eventStudy() {
-    const kind = $("#ev-kind").value, grp = $("#ev-group").value;
-    const rows = paths.rows.filter((r) => r.kind === kind).map((r) => ({ ...r, lab: byId[r.id]?._lab || r.label, out: r.win == null ? null : r.win ? "win" : "loss" }));
-    let groups;
-    if (grp === "all") groups = [{ name: kind === "entry" ? "all entries" : "all exits", color: css("--s1"), rows }];
-    else if (grp === "outcome") groups = [{ name: "win", color: css("--s1"), rows: rows.filter((r) => r.out === "win") }, { name: "loss", color: css("--s2"), rows: rows.filter((r) => r.out === "loss") }];
-    else {
-      const counts = {}; rows.forEach((r) => (counts[r.lab] = (counts[r.lab] || 0) + 1));
-      groups = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([l]) => ({ name: l, color: lc(l), rows: rows.filter((r) => r.lab === l) }));
-    }
-    const series = groups.map((g) => ({
-      name: `${g.name} (${g.rows.length})`, color: g.color,
-      med: xs.map((_, i) => median(g.rows.map((r) => r.px[i]))),
-      lo: xs.map((_, i) => quantile(g.rows.map((r) => r.px[i]), 0.25)),
-      hi: xs.map((_, i) => quantile(g.rows.map((r) => r.px[i]), 0.75)),
-    }));
-    $("#ev-n").textContent = `${rows.length} ${kind === "entry" ? "entries" : "exits"}`;
+  // ---- event study (aggregated on the server)
+  let evSeq = 0;
+  async function eventStudy() {
+    const kind = $("#ev-kind").value, grp = $("#ev-group").value, my = ++evSeq;
+    const E = await api(`/api/event?${qs({ kind, group: grp, labels: grp === "label" ? JSON.stringify(L) : "" })}`);
+    if (my !== evSeq) return;
+    const xs = []; for (let o = -E.span; o <= E.span; o += E.step) xs.push(o);
+    const fx = xs.slice(0, -1);
+    const color = (name, i) => (grp === "outcome" ? css(name === "win" ? "--s1" : "--s2") : grp === "label" ? lc(name) : css("--s1"));
+    const series = E.series.map((s, i) => ({ name: `${s.name} (${s.n.toLocaleString()})`, color: color(s.name, i), med: s.med, lo: s.lo, hi: s.hi }));
+    $("#ev-n").textContent = `${E.total.toLocaleString()} ${kind === "entry" ? "entries" : "exits"}`;
     $("#ev-legend").innerHTML = series.map((s) => `<span><span class="sw" style="background:${s.color}"></span>${esc(s.name)}</span>`).join("");
+    if (!series.length) { $("#ev-price").innerHTML = '<span class="muted">no data</span>'; $("#ev-flow").innerHTML = ""; return; }
     Charts.bands($("#ev-price"), xs, series, { noBand: grp !== "all", zeroLabel: kind });
-    const base = groups[0]?.rows || [];
-    const mean = (arr) => { const v = arr.filter((x) => x != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : 0; };
-    Charts.flow($("#ev-flow"), fx, fx.map((_, i) => mean(base.map((r) => r.buy[i]))), fx.map((_, i) => mean(base.map((r) => r.sell[i]))),
-      { counts: fx.map((_, i) => mean(base.map((r) => r.n[i]))) });
+    Charts.flow($("#ev-flow"), fx, E.flow.buy, E.flow.sell, { counts: E.flow.n });
   }
   $("#ev-kind").addEventListener("change", eventStudy);
   $("#ev-group").addEventListener("change", eventStudy);
@@ -151,7 +151,7 @@ route("strategy", async (view) => {
       "buy_ratio_5", "buy_ratio_15", "net_sol_15", "tps_15", "uniq_buyers_15", "prev_sol", "prev_slot_gap", "max_buy_5", "max_sell_5", "age_s", "mcap_usd", "sol", "f_chg_30", "f_max_60"];
     const groups = [["entries", entries], ["entry wins", entries.filter((t) => outcome(t) === "win")], ["entry losses", entries.filter((t) => outcome(t) === "loss")],
       ["exit triggers", exits], ["exit wins", exits.filter((t) => outcome(t) === "win")], ["exit losses", exits.filter((t) => outcome(t) === "loss")]];
-    $("#profile").innerHTML = `<div class="tablewrap"><table><thead><tr><th class="l">indicator</th>${groups.map(([n, g]) => `<th>${n} (${g.length})</th>`).join("")}</tr></thead><tbody>
+    $("#profile").innerHTML = `<div class="tablewrap"><table><thead><tr><th class="l">indicator</th>${groups.map(([n, g]) => `<th>${n} (${g.length.toLocaleString()})</th>`).join("")}</tr></thead><tbody>
       ${keys.map((k) => { const f = featFmt(k); const name = (FEATURES.find((x) => x[0] === k) || [k, k])[1];
         return `<tr><td class="l">${name} <span class="muted mono small">${k}</span></td>${groups.map(([, g]) => `<td>${f(median(g.map((t) => t[k])))}</td>`).join("")}</tr>`; }).join("")}
     </tbody></table></div>`;
@@ -170,22 +170,27 @@ route("strategy", async (view) => {
     edges[0] = -Infinity; edges[nb] = Infinity;
     const labels = edges.slice(0, -1).map((e, i) => f(i === 0 ? lo : e));
     Charts.grouped($("#fx"), labels, [{ name: "win", color: css("--s1"), counts: binCounts(w, edges) }, { name: "loss", color: css("--s2"), counts: binCounts(l, edges) }]);
-    const qs = [0.1, 0.25, 0.5, 0.75, 0.9];
-    $("#fx-q").innerHTML = `<table style="margin-top:8px"><thead><tr><th class="l">group</th>${qs.map((q) => `<th>p${q * 100}</th>`).join("")}</tr></thead><tbody>
-      ${[["win", w], ["loss", l], ["all", rows.map((t) => t[k])]].map(([n, v]) => `<tr><td class="l">${n} (${v.filter((x) => x != null).length})</td>${qs.map((q) => `<td>${f(quantile(v, q))}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+    const qv = [0.1, 0.25, 0.5, 0.75, 0.9];
+    $("#fx-q").innerHTML = `<table style="margin-top:8px"><thead><tr><th class="l">group</th>${qv.map((q) => `<th>p${q * 100}</th>`).join("")}</tr></thead><tbody>
+      ${[["win", w], ["loss", l], ["all", rows.map((t) => t[k])]].map(([n, v]) => `<tr><td class="l">${n} (${v.filter((x) => x != null).length.toLocaleString()})</td>${qv.map((q) => `<td>${f(quantile(v, q))}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
   }
   ["#fx-f", "#fx-k"].forEach((s) => $(s).addEventListener("change", explorer));
 
+  // ---- scatter: SVG slows down past a few thousand dots, so plot an even sample
+  const SCATTER_MAX = 4000;
   function scatterView() {
-    const x = $("#sx-x").value, y = $("#sx-y").value, rows = $("#sx-k").value === "entry" ? entries : exits;
+    const x = $("#sx-x").value, y = $("#sx-y").value, all = ($("#sx-k").value === "entry" ? entries : exits).filter((t) => outcome(t));
+    const stride = Math.max(1, Math.ceil(all.length / SCATTER_MAX));
+    const rows = stride > 1 ? all.filter((_, i) => i % stride === 0) : all;
+    $("#sx-note").textContent = `click a dot to open it · axes clipped to p1–p99${stride > 1 ? ` · ${rows.length.toLocaleString()} of ${all.length.toLocaleString()} shown` : ""}`;
     const fxf = featFmt(x), fyf = featFmt(y);
-    Charts.scatter($("#sx"), rows.filter((t) => outcome(t)).map((t) => ({
+    Charts.scatter($("#sx"), rows.map((t) => ({
       x: t[x], y: t[y], color: outcome(t) === "win" ? css("--s1") : css("--s2"),
-      tip: `<b>${esc(t.symbol)}</b> ${fmtTime(t.ts)}<br>${x}: <b>${fxf(t[x])}</b><br>${y}: <b>${fyf(t[y])}</b><br>position PnL: <b>${fmtPct(posBy[t.position_id]?.pnl_pct)}</b>`,
+      tip: `<b>${esc(t.symbol)}</b> ${fmtTime(t.ts)}<br>${x}: <b>${fxf(t[x])}</b><br>${y}: <b>${fyf(t[y])}</b><br>position PnL: <b>${fmtPct(t.pnl_pct)}</b>`,
       onClick: () => (location.hash = `#/token/${t.mint}?t=${t.id}`),
     })), { xfmt: fxf, yfmt: fyf, xLabel: x, yLabel: y });
   }
   ["#sx-x", "#sx-y", "#sx-k"].forEach((s) => $(s).addEventListener("change", scatterView));
 
-  relabel(); explorer(); scatterView();
+  relabel(); eventStudy(); explorer(); scatterView();
 });

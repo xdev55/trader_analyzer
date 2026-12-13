@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import time
 from collections import Counter
 from typing import Any
 
@@ -277,7 +278,10 @@ def analyze(conn: sqlite3.Connection, cfg: Config) -> None:
         created = tok.get("created_ts")
         rows = conn.execute(
             "SELECT * FROM trades WHERE mint=? ORDER BY slot, COALESCE(tx_idx, 0), sig", (mint,)).fetchall()
-        tape = Tape(rows, wallet)
+        # only a complete market tape gives market context; otherwise the "tape" would be the trader's own
+        # trades and every lookback/label would be computed from them alone
+        has_tape = bool(tok.get("fetch_done"))
+        tape = Tape(rows if has_tape else [], wallet)
         wins = json.loads(tok.get("windows") or "[]")
         from_creation = bool(created and wins and wins[0][0] <= created)
         # trader trades include transfers (in/out); the tape holds only buys/sells
@@ -303,6 +307,8 @@ def analyze(conn: sqlite3.Connection, cfg: Config) -> None:
             }
             if f["mcap_sol"] is not None and r["sol"]:
                 f["mcap_usd"] = _r(f["mcap_sol"] * (r["usd"] / r["sol"]), 0)
+            if not has_tape:
+                f["no_tape"] = True
             if j is not None:
                 f["px_before"] = float(tape.ff[j - 1]) if j > 0 else float(tape.ff[j])
                 ath = float(tape.cummax[j - 1]) if j > 0 else math.nan
@@ -344,11 +350,11 @@ def analyze(conn: sqlite3.Connection, cfg: Config) -> None:
                         pos["first_buy"] = r["ts"]
                         pos["entry_px"] = r["price_sol"]
                         pos["entry_feat"] = f
-                        f["entry_label"] = entry_label(f, L)
+                        f["entry_label"] = entry_label(f, L) if has_tape else None
                         if j is not None:
                             pending_paths.append((r["id"], "entry", f, pos["id"], tape.path(j, f.get("px_before"))))
                     f["scale_in"] = pos["buys"] > 1
-                    if pos["buys"] > 1:
+                    if pos["buys"] > 1 and has_tape:
                         f["entry_label"] = entry_label(f, L)
                 else:
                     pos["transfers"] += 1
@@ -388,7 +394,7 @@ def analyze(conn: sqlite3.Connection, cfg: Config) -> None:
                             f["peak_gain"] = _r(_pct(peak, pos["entry_px"]), 4)
                             f["dd_from_peak"] = _r(_pct(f.get("px_before"), peak), 4)
                         f["since_entry_s"] = int(r["ts"] - pos["first_buy"])
-                    f["exit_label"] = exit_label(f, L)
+                    f["exit_label"] = exit_label(f, L) if has_tape else None
                     if pos["exit_feat"] is None:
                         pos["exit_feat"] = f
                         if j is not None:
@@ -476,8 +482,8 @@ def analyze(conn: sqlite3.Connection, cfg: Config) -> None:
             "first_ts": trader_all[0]["ts"] if trader_all else None,
             "last_ts": trader_all[-1]["ts"] if trader_all else None,
             "first_age_s": (trader_all[0]["ts"] - created) if (trader_all and created) else None,
-            "market_trades": tape.n, "truncated": bool(tok.get("truncated")),
-            "fetched": bool(tok.get("fetch_done")),
+            "market_trades": max(0, tape.n - len(tb) - len(ts_)), "truncated": bool(tok.get("truncated")),
+            "fetched": has_tape,
             "venues": dict(Counter(r["venue"] for r in trader_all)),
             "entry_labels": dict(Counter(p.get("entry_label") for p in positions if p.get("entry_label"))),
         })
@@ -516,4 +522,5 @@ def _summary(conn: sqlite3.Connection, cfg: Config, window: dict[str, Any]) -> N
         "median_hold_s": holds[len(holds) // 2] if holds else None,
         "unpriced_positions": sum(1 for p in pos if p.get("unpriced")),
         "market_trades": market, "tokens_fetched": tok[1] or 0, "tokens_truncated": tok[2] or 0,
+        "analyzed_at": int(time.time()),
     })

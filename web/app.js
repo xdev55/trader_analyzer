@@ -2,14 +2,18 @@
 const { fmtShort, fmtPct, css } = window.Charts;
 const App = { cache: {}, labels: null };
 
-async function api(path) {
-  if (App.cache[path]) return App.cache[path];
+async function getJSON(path) {
   const r = await fetch(path);
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  const j = await r.json();
-  App.cache[path] = j;
-  return j;
+  return r.json();
 }
+/** Cached GET for data that only changes when the analysis is re-run. */
+async function api(path) {
+  if (!App.cache[path]) App.cache[path] = getJSON(path).catch((e) => { delete App.cache[path]; throw e; });
+  return App.cache[path];
+}
+const qs = (o) => Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join("&");
+function debounce(fn, ms = 250) { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; }
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -53,8 +57,9 @@ const LABEL_HELP = {
 function entryLabel(f, L) {
   const w = L.window;
   if (f.age_s != null && f.age_s <= L.snipe_age) return "snipe";
-  const last = f.px_before, hi = f["hi_" + w], chg = f["chg_" + w] || 0, depth = f["depth_" + w] || 0, reb = f["rebound_" + w] || 0;
-  if (last && hi && last >= hi * L.near_high) {
+  // hi_ratio_W = last price before the trade / W-second high (computed on the server)
+  const hr = f["hi_ratio_" + w], chg = f["chg_" + w] || 0, depth = f["depth_" + w] || 0, reb = f["rebound_" + w] || 0;
+  if (hr != null && hr >= L.near_high) {
     if (chg >= L.breakout_change) return "breakout";
     if (chg >= L.momentum_change) return "momentum";
   }
@@ -129,23 +134,25 @@ function logEdges(lo, hi, perDecade = 2) {
 }
 const edgeLabels = (edges, f = fmtShort) => edges.slice(0, -1).map((e, i) => (i === edges.length - 2 ? `>${f(e)}` : `${f(e)}`));
 
-/* ---------------- Overview ---------------- */
+/* ---------------- Overview (aggregated on the server) ---------------- */
+const AGE_LABELS = ["<5s", "5-10s", "10-20s", "20-30s", "30-60s", "1-2m", "2-5m", "5-10m", "10-30m", "30-60m", "1-6h", "6-24h", ">1d"];
+const EFF_LABELS = ["<-1", "-1…-.5", "-.5…0", "0….25", ".25….5", ".5….75", ".75….9", ".9…1"];
+const COUNT_LABELS = ["1", "2", "3", "4", "5", "6-7", "8-10", "11-15", "16+"];
+
 route("overview", async (view) => {
-  const [s, pos, trades] = await Promise.all([api("/api/summary"), api("/api/positions"), api("/api/trades")]);
-  const S = s.summary;
-  const closed = pos.filter((p) => p.pnl_sol != null);
-  const buys = trades.filter((t) => t.side === "buy"), sells = trades.filter((t) => t.side === "sell");
+  const O = await api("/api/overview");
+  const S = O.summary;
   view.innerHTML = `
     <div class="kpis">
-      ${kpi("Tokens traded", S.tokens ?? "–", `${S.tokens_fetched ?? 0} with market tape${S.tokens_truncated ? `, ${S.tokens_truncated} truncated` : ""}`)}
-      ${kpi("Positions", S.positions ?? "–", `${S.closed_positions} closed · ${S.open_positions} open · ${S.partial_positions} partial`)}
-      ${kpi("Buys / sells", `${S.buys} / ${S.sells}`, `${(S.sells / Math.max(1, S.closed_positions)).toFixed(1)} sells per closed position`)}
+      ${kpi("Tokens traded", fmtShort(S.tokens ?? 0), `${fmtShort(S.tokens_fetched ?? 0)} with market tape${S.tokens_truncated ? `, ${S.tokens_truncated} truncated` : ""}`)}
+      ${kpi("Positions", fmtShort(S.positions ?? 0), `${fmtShort(S.closed_positions)} closed · ${fmtShort(S.open_positions)} open · ${fmtShort(S.partial_positions)} partial`)}
+      ${kpi("Buys / sells", `${fmtShort(S.buys)} / ${fmtShort(S.sells)}`, `${(S.sells / Math.max(1, S.closed_positions)).toFixed(1)} sells per closed position`)}
       ${kpi("Bought", `${fmtShort(S.sol_bought)} SOL`, `$${fmtShort(S.usd_bought)}`)}
       ${kpi("Sold", `${fmtShort(S.sol_sold)} SOL`, `$${fmtShort(S.usd_sold)}`)}
       ${kpi("Realized PnL", `<span class="${signCls(S.pnl_sol)}">${fmtShort(S.pnl_sol)} SOL</span>`, `$${fmtShort(S.pnl_usd)} · closed positions only`)}
-      ${kpi("Win rate", fmtPct(S.win_rate, 1).replace("+", ""), `${closed.filter((p) => p.pnl_sol > 0).length} of ${closed.length}`)}
-      ${kpi("Median hold", fmtDur(S.median_hold_s), `first sell after ${fmtDur(median(pos.map((p) => p.first_sell_after_s)))} (median)`)}
-      ${kpi("Median buy", `${fmtShort(median(buys.map((t) => t.sol)))} SOL`, `p90 ${fmtShort(quantile(buys.map((t) => t.sol), 0.9))} SOL`)}
+      ${kpi("Win rate", fmtPct(S.win_rate, 1).replace("+", ""), `${fmtShort(O.wins)} of ${fmtShort(O.closed)}`)}
+      ${kpi("Median hold", fmtDur(S.median_hold_s), `first sell after ${fmtDur(O.median_first_sell_s)} (median)`)}
+      ${kpi("Median buy", `${fmtShort(O.median_buy_sol)} SOL`, `p90 ${fmtShort(O.p90_buy_sol)} SOL`)}
       ${kpi("Fees paid", `${fmtShort(S.fees_sol)} SOL`, "network + priority")}
       ${kpi("Market trades", fmtShort(S.market_trades), "others' swaps in the windows")}
     </div>
@@ -155,6 +162,7 @@ route("overview", async (view) => {
       <div class="card"><h3>Trades per hour of day (UTC)</h3><div class="chart-legend"><span><span class="sw" style="background:var(--t-buy)"></span>buys</span><span><span class="sw" style="background:var(--t-sell)"></span>sells</span></div><div id="c-hour"></div></div>
     </div>
     <h2>How it enters and exits</h2>
+    <div class="desc">Labels need the market around the trade, so they cover only the ${fmtShort(O.positions_with_tape)} positions in tokens with a complete market tape.</div>
     <div class="grid g2">
       <div class="card"><h3>Entry type (first buy of each position)</h3><div class="desc">Rule-based labels from the lookback window. Tune them on the Strategy page.</div><div id="c-entry"></div></div>
       <div class="card"><h3>Exit trigger (first sell of each position)</h3><div class="desc">What the market looked like when it started selling.</div><div id="c-exit"></div></div>
@@ -166,73 +174,71 @@ route("overview", async (view) => {
       <div class="card"><h3>Buy size (SOL)</h3><div id="c-buy"></div></div>
       <div class="card"><h3>Entry market cap (USD)</h3><div id="c-mcap"></div></div>
       <div class="card"><h3>Token age at entry</h3><div id="c-age"></div></div>
-      <div class="card"><h3>Exit efficiency</h3><div class="desc">(avg exit − entry) / (peak − entry). 1 = sold the top.</div><div id="c-eff"></div></div>
+      <div class="card"><h3>Exit efficiency</h3><div class="desc">(avg exit − entry) / (peak − entry). 1 = sold the top. Tokens with tape only.</div><div id="c-eff"></div></div>
       <div class="card"><h3>Buys per position (scale-in)</h3><div id="c-nb"></div></div>
       <div class="card"><h3>Sells per position (exit chunking)</h3><div id="c-ns"></div></div>
       <div class="card"><h3>Sell span (first → last sell)</h3><div id="c-span"></div></div>
     </div>`;
 
-  // daily pnl
-  const byDay = {};
-  closed.forEach((p) => { const d = fmtTime(p.close_ts).slice(0, 10); byDay[d] = (byDay[d] || 0) + p.pnl_sol; });
-  Charts.bars($("#c-daily"), Object.keys(byDay).sort().map((d) => ({ label: d.slice(5), value: byDay[d],
-    color: byDay[d] >= 0 ? css("--s1") : css("--s2"), tip: `<b>${d}</b><br>PnL ${fmtShort(byDay[d])} SOL` })));
-  // hour of day
-  const hb = new Array(24).fill(0), hs = new Array(24).fill(0);
-  trades.forEach((t) => { const h = new Date(t.ts * 1000).getUTCHours(); if (t.side === "buy") hb[h]++; else if (t.side === "sell") hs[h]++; });
+  Charts.bars($("#c-daily"), O.daily_pnl.map((d) => ({ label: d.day.slice(5), value: d.pnl_sol,
+    color: d.pnl_sol >= 0 ? css("--s1") : css("--s2"), tip: `<b>${d.day}</b><br>PnL ${fmtShort(d.pnl_sol)} SOL` })));
   Charts.grouped($("#c-hour"), [...Array(24).keys()].map((h) => String(h).padStart(2, "0")),
-    [{ name: "buys", color: css("--t-buy"), counts: hb }, { name: "sells", color: css("--t-sell"), counts: hs }]);
-  // labels
-  const labelBars = (key, order) => order.map((l) => {
-    const ps = pos.filter((p) => p[key] === l), c = ps.filter((p) => p.pnl_sol != null);
-    const wr = c.length ? c.filter((p) => p.pnl_sol > 0).length / c.length : null;
-    return { label: l, value: ps.length, color: lc(l), tip: `<b>${l}</b> — ${LABEL_HELP[l]}<br>positions: <b>${ps.length}</b><br>win rate: <b>${fmtPct(wr).replace("+", "")}</b><br>PnL: <b>${fmtShort(c.reduce((a, p) => a + p.pnl_sol, 0))} SOL</b><br>median PnL: <b>${fmtPct(median(c.map((p) => p.pnl_pct)))}</b>` };
-  });
-  Charts.bars($("#c-entry"), labelBars("entry_label", ENTRY_LABELS), { rotate: false });
-  Charts.bars($("#c-exit"), labelBars("exit_label", EXIT_LABELS), { rotate: false });
-  // distributions
-  const hist = (id, vals, edges, labels, color) => Charts.bars($(id), binCounts(vals, edges).map((c, i) => ({ label: labels[i], value: c, color, tip: `<b>${labels[i]}</b><br>${c}` })));
-  hist("#c-hold", closed.map((p) => p.hold_s), HOLD_EDGES, HOLD_LABELS, css("--s1"));
-  Charts.bars($("#c-pnl"), binCounts(closed.map((p) => p.pnl_pct), PNL_EDGES).map((c, i) => ({ label: PNL_LABELS[i], value: c, color: PNL_EDGES[i] >= 0 ? css("--s1") : css("--s2"), tip: `<b>${PNL_LABELS[i]}</b><br>${c} positions` })), { rotate: true });
-  const be = [0, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 5, 10, 1e9];
-  hist("#c-buy", buys.map((t) => t.sol), be, edgeLabels(be), css("--t-buy"));
-  const me = logEdges(1000, 1e8, 3);
-  hist("#c-mcap", pos.map((p) => p.entry_mcap_usd), me, edgeLabels(me), css("--s3"));
-  const ae = [0, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600, 21600, 86400, 1e12];
-  hist("#c-age", pos.map((p) => p.entry_age_s), ae, ["<5s", "5-10s", "10-20s", "20-30s", "30-60s", "1-2m", "2-5m", "5-10m", "10-30m", "30-60m", "1-6h", "6-24h", ">1d"], css("--s4"));
-  const ee = [-10, -1, -0.5, 0, 0.25, 0.5, 0.75, 0.9, 1.01];
-  hist("#c-eff", closed.map((p) => p.exit_efficiency), ee, ["<-1", "-1…-.5", "-.5…0", "0….25", ".25….5", ".5….75", ".75….9", ".9…1"], css("--s7"));
-  const ne = [1, 2, 3, 4, 5, 6, 8, 11, 16, 1e9], nl = ["1", "2", "3", "4", "5", "6-7", "8-10", "11-15", "16+"];
-  hist("#c-nb", pos.map((p) => p.buys), ne, nl, css("--t-buy"));
-  hist("#c-ns", pos.map((p) => p.sells), ne, nl, css("--t-sell"));
-  hist("#c-span", pos.filter((p) => p.sells > 1).map((p) => p.sell_span_s), HOLD_EDGES, HOLD_LABELS, css("--t-sell"));
+    [{ name: "buys", color: css("--t-buy"), counts: O.hour_buys }, { name: "sells", color: css("--t-sell"), counts: O.hour_sells }]);
+  const labelBars = (rows) => rows.map((r) => ({ label: r.label, value: r.n, color: lc(r.label),
+    tip: `<b>${r.label}</b> — ${LABEL_HELP[r.label]}<br>positions: <b>${fmtShort(r.n)}</b><br>win rate: <b>${fmtPct(r.win_rate).replace("+", "")}</b><br>PnL: <b>${fmtShort(r.pnl_sol)} SOL</b><br>median PnL: <b>${fmtPct(r.median_pnl_pct)}</b>` }));
+  Charts.bars($("#c-entry"), labelBars(O.entry_labels), { rotate: false });
+  Charts.bars($("#c-exit"), labelBars(O.exit_labels), { rotate: false });
+  const H = O.hist;
+  const hist = (id, h, labels, color, opt) => Charts.bars($(id), h.counts.map((c, i) => ({ label: labels[i], value: c,
+    color: typeof color === "function" ? color(i) : color, tip: `<b>${labels[i]}</b><br>${fmtShort(c)}` })), opt);
+  hist("#c-hold", H.hold, HOLD_LABELS, css("--s1"));
+  hist("#c-pnl", H.pnl, PNL_LABELS, (i) => (H.pnl.edges[i] >= 0 ? css("--s1") : css("--s2")), { rotate: true });
+  hist("#c-buy", H.buy, edgeLabels(H.buy.edges), css("--t-buy"));
+  hist("#c-mcap", H.mcap, edgeLabels(H.mcap.edges), css("--s3"));
+  hist("#c-age", H.age, AGE_LABELS, css("--s4"));
+  hist("#c-eff", H.eff, EFF_LABELS, css("--s7"));
+  hist("#c-nb", H.nb, COUNT_LABELS, css("--t-buy"));
+  hist("#c-ns", H.ns, COUNT_LABELS, css("--t-sell"));
+  hist("#c-span", H.span, HOLD_LABELS, css("--t-sell"));
 });
 
 /* ---------------- Tokens ---------------- */
-function sortableTable(container, columns, rows, opt = {}) {
-  let key = opt.sort || columns[0].key, dir = opt.dir || -1, limit = opt.limit || 500;
-  function draw() {
-    const sorted = [...rows].sort((a, b) => {
-      const va = typeof columns.find((c) => c.key === key)?.sortv === "function" ? columns.find((c) => c.key === key).sortv(a) : a[key];
-      const vb = typeof columns.find((c) => c.key === key)?.sortv === "function" ? columns.find((c) => c.key === key).sortv(b) : b[key];
-      if (va == null) return 1; if (vb == null) return -1;
-      return (va > vb ? 1 : va < vb ? -1 : 0) * dir;
-    });
-    const shown = sorted.slice(0, limit);
-    container.innerHTML = `<div class="tablewrap"><table><thead><tr>${columns.map((c) => `<th class="${c.l ? "l" : ""}" data-k="${c.key}">${c.label}${c.key === key ? (dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
-      <tbody>${shown.map((r, i) => `<tr data-i="${i}" class="${opt.rowClass ? opt.rowClass(r) : ""}" style="cursor:${opt.onRow ? "pointer" : "default"}">${columns.map((c) => `<td class="${c.l ? "l" : ""}">${c.fmt ? c.fmt(r[c.key], r) : esc(r[c.key])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
-      ${sorted.length > limit ? `<div class="muted small" style="margin-top:6px">showing ${limit} of ${sorted.length} <button id="more">show more</button></div>` : `<div class="muted small" style="margin-top:6px">${sorted.length} rows</div>`}`;
-    container.querySelectorAll("th").forEach((th) => th.addEventListener("click", () => { const k = th.dataset.k; if (k === key) dir = -dir; else { key = k; dir = -1; } draw(); }));
-    if (opt.onRow) container.querySelectorAll("tbody tr").forEach((tr) => tr.addEventListener("click", () => opt.onRow(shown[+tr.dataset.i])));
-    const more = container.querySelector("#more");
-    if (more) more.addEventListener("click", () => { limit += 1000; draw(); });
+/** Table whose sorting, filtering and paging happen on the server. load({sort, dir, offset, limit}) -> {total, rows} */
+function serverTable(container, columns, load, opt = {}) {
+  const st = { sort: opt.sort || columns[0].key, dir: opt.dir || -1, offset: 0, limit: opt.limit || 200 };
+  let seq = 0;
+  async function draw() {
+    const my = ++seq;
+    container.style.opacity = 0.6;
+    let res;
+    try { res = await load({ ...st }); } finally { if (my === seq) container.style.opacity = 1; }
+    if (my !== seq) return; // a newer request replaced this one
+    const { total, rows } = res;
+    const a = total ? st.offset + 1 : 0, b = Math.min(total, st.offset + rows.length);
+    container.innerHTML = `<div class="tablewrap"><table><thead><tr>${columns.map((c) => `<th class="${c.l ? "l" : ""}" data-k="${c.key}" ${c.nosort ? 'style="cursor:default"' : ""}>${c.label}${c.key === st.sort ? (st.dir > 0 ? " ▲" : " ▼") : ""}</th>`).join("")}</tr></thead>
+      <tbody>${rows.map((r, i) => `<tr data-i="${i}" style="cursor:${opt.onRow ? "pointer" : "default"}">${columns.map((c) => `<td class="${c.l ? "l" : ""}">${c.fmt ? c.fmt(r[c.key], r) : esc(r[c.key])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
+      <div class="pager muted small"><button data-p="first" ${st.offset ? "" : "disabled"}>«</button><button data-p="prev" ${st.offset ? "" : "disabled"}>‹ prev</button>
+        <span>rows ${fmtShort(a)}–${fmtShort(b)} of ${total.toLocaleString()}</span>
+        <button data-p="next" ${b < total ? "" : "disabled"}>next ›</button></div>`;
+    container.querySelectorAll("th").forEach((th) => th.addEventListener("click", () => {
+      const c = columns.find((x) => x.key === th.dataset.k); if (c.nosort) return;
+      if (c.key === st.sort) st.dir = -st.dir; else { st.sort = c.key; st.dir = -1; }
+      st.offset = 0; draw();
+    }));
+    if (opt.onRow) container.querySelectorAll("tbody tr").forEach((tr) => tr.addEventListener("click", () => opt.onRow(rows[+tr.dataset.i])));
+    container.querySelectorAll("[data-p]").forEach((btn) => btn.addEventListener("click", () => {
+      const p = btn.dataset.p;
+      st.offset = p === "first" ? 0 : p === "prev" ? Math.max(0, st.offset - st.limit) : st.offset + st.limit;
+      draw();
+    }));
   }
-  draw();
+  draw().catch((e) => (container.innerHTML = `<div class="card">Error: ${esc(e.message)}</div>`));
+  return { reload() { st.offset = 0; return draw(); } };
 }
 
 route("tokens", async (view) => {
-  const rows = await api("/api/tokens");
   view.innerHTML = `<div class="controls"><input id="q" placeholder="filter symbol / mint" style="width:260px">
+    <label>market tape <select id="tape"><option value="">all</option><option value="1">fetched</option><option value="0">not fetched</option></select></label>
     <a href="/api/export/tokens.csv">export CSV</a></div><div id="tbl"></div>`;
   const cols = [
     { key: "symbol", label: "Token", l: true, fmt: (v, r) => `<b>${esc(v || short(r.mint))}</b> <span class="muted mono small">${short(r.mint)}</span>${r.truncated ? ' <span class="badge" title="tape capped by max_pages_per_slice">trunc</span>' : ""}${!r.fetched ? ' <span class="badge" title="market tape not fetched">no tape</span>' : ""}` },
@@ -242,53 +248,44 @@ route("tokens", async (view) => {
     { key: "sol_in", label: "SOL in", fmt: fmtShort }, { key: "sol_out", label: "SOL out", fmt: fmtShort },
     { key: "pnl_sol", label: "PnL SOL", fmt: (v) => `<span class="${signCls(v)}">${fmtShort(v)}</span>` },
     { key: "market_trades", label: "Tape trades", fmt: fmtShort },
-    { key: "entry_labels", label: "Entry types", l: true, sortv: (r) => Object.keys(r.entry_labels || {})[0] || "", fmt: (v) => Object.entries(v || {}).map(([k, n]) => `<span class="badge">${k} ${n}</span>`).join(" ") },
+    { key: "entry_labels", label: "Entry types", l: true, fmt: (v) => Object.entries(v || {}).map(([k, n]) => `<span class="badge">${k} ${n}</span>`).join(" ") },
   ];
-  const draw = () => {
-    const q = $("#q").value.toLowerCase();
-    sortableTable($("#tbl"), cols, rows.filter((r) => !q || (r.symbol || "").toLowerCase().includes(q) || r.mint.toLowerCase().includes(q)),
-      { sort: "first_ts", dir: -1, onRow: (r) => (location.hash = `#/token/${r.mint}`) });
-  };
-  $("#q").addEventListener("input", draw);
-  draw();
+  const t = serverTable($("#tbl"), cols, (st) => getJSON(`/api/tokens?${qs({ ...st, q: $("#q").value, tape: $("#tape").value })}`),
+    { sort: "first_ts", dir: -1, onRow: (r) => (location.hash = `#/token/${r.mint}`) });
+  $("#q").addEventListener("input", debounce(() => t.reload()));
+  $("#tape").addEventListener("change", () => t.reload());
 });
 
-/* ---------------- Trades explorer ---------------- */
+/* ---------------- Trades explorer (paged on the server) ---------------- */
 route("trades", async (view) => {
-  const trades = await api("/api/trades");
   view.innerHTML = `<div class="controls">
     <label>side <select id="f-side"><option value="">all</option><option>buy</option><option>sell</option><option value="first">position entries</option><option value="exit">exit triggers</option></select></label>
     <label>label <select id="f-label"><option value="">all</option>${[...ENTRY_LABELS, ...EXIT_LABELS].map((l) => `<option>${l}</option>`).join("")}</select></label>
+    <label>market tape <select id="f-tape"><option value="">all</option><option value="1">fetched</option><option value="0">not fetched</option></select></label>
     <label>token <input id="f-q" placeholder="symbol / mint"></label>
     <label>min SOL <input id="f-min" type="number" step="0.01" value="0"></label>
     <a href="/api/export/trader_trades.csv">export all features (CSV)</a></div><div id="tbl"></div>`;
   const pct = (v) => `<span class="${signCls(v)}">${fmtPct(v)}</span>`;
   const cols = [
     { key: "ts", label: "Time (UTC)", l: true, fmt: fmtTime },
-    { key: "symbol", label: "Token", l: true, fmt: (v) => `<b>${esc(v)}</b>` },
+    { key: "symbol", label: "Token", l: true, fmt: (v, r) => `<b>${esc(v)}</b>${r.tape ? "" : ' <span class="badge" title="market tape not fetched">no tape</span>'}` },
     { key: "side", label: "Side", fmt: (v, r) => `<span class="${v === "buy" ? "t-buy" : "t-sell"}">${v}${r.scale_in ? "+" : ""}</span>` },
     { key: "sol", label: "SOL", fmt: fmtShort }, { key: "mcap_usd", label: "Mcap $", fmt: fmtShort },
     { key: "age_s", label: "Age", fmt: fmtDur },
-    { key: "label", label: "Label", sortv: (r) => r.entry_label || r.exit_label, fmt: (v, r) => esc(r.entry_label || r.exit_label || "") },
+    { key: "label", label: "Label", fmt: (v, r) => esc(r.entry_label || r.exit_label || "") },
     { key: "chg_15", label: "Δ15s", fmt: pct }, { key: "chg_60", label: "Δ60s", fmt: pct },
     { key: "dd_hi_60", label: "vs hi60", fmt: pct }, { key: "rebound_60", label: "rebound60", fmt: pct },
     { key: "buy_ratio_15", label: "buy% 15s", fmt: (v) => (v == null ? "–" : (v * 100).toFixed(0) + "%") },
     { key: "tps_15", label: "tps15", fmt: fmtShort },
-    { key: "prev_side", label: "Trigger", fmt: (v, r) => (v ? `<span class="${v === "buy" ? "side-buy" : "side-sell"}">${v}</span> ${fmtShort(r.prev_sol)} · ${r.prev_slot_gap}sl` : "–") },
+    { key: "prev_sol", label: "Trigger", fmt: (v, r) => (r.prev_side ? `<span class="${r.prev_side === "buy" ? "side-buy" : "side-sell"}">${r.prev_side}</span> ${fmtShort(v)} · ${r.prev_slot_gap}sl` : "–") },
     { key: "pnl_at_sell", label: "PnL@sell", fmt: pct },
     { key: "f_chg_30", label: "+30s after", fmt: pct },
   ];
-  const draw = () => {
-    const side = $("#f-side").value, lab = $("#f-label").value, q = $("#f-q").value.toLowerCase(), min = +$("#f-min").value || 0;
-    const rows = trades.filter((t) => (t.side === "buy" || t.side === "sell") &&
-      (!side || (side === "first" ? t.entry_label && !t.scale_in : side === "exit" ? t.exit_label && t.since_entry_s != null : t.side === side)) &&
-      (!lab || t.entry_label === lab || t.exit_label === lab) &&
-      (!q || (t.symbol || "").toLowerCase().includes(q) || t.mint.toLowerCase().includes(q)) && (t.sol || 0) >= min);
-    sortableTable($("#tbl"), cols, rows, { sort: "ts", dir: -1, rowClass: (r) => (r.side === "sell" ? "" : ""),
-      onRow: (r) => (location.hash = `#/token/${r.mint}?t=${r.id}`) });
-  };
-  ["#f-side", "#f-label", "#f-q", "#f-min"].forEach((s) => $(s).addEventListener("input", draw));
-  draw();
+  const filters = () => ({ side: $("#f-side").value, label: $("#f-label").value, tape: $("#f-tape").value, q: $("#f-q").value, min: +$("#f-min").value || "" });
+  const t = serverTable($("#tbl"), cols, (st) => getJSON(`/api/trades?${qs({ ...st, ...filters() })}`),
+    { sort: "ts", dir: -1, onRow: (r) => (location.hash = `#/token/${r.mint}?t=${r.id}`) });
+  ["#f-side", "#f-label", "#f-tape"].forEach((s) => $(s).addEventListener("change", () => t.reload()));
+  ["#f-q", "#f-min"].forEach((s) => $(s).addEventListener("input", debounce(() => t.reload())));
 });
 
 boot();

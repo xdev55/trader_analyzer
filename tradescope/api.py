@@ -8,6 +8,7 @@ import io
 import json
 import os
 import secrets
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
@@ -16,11 +17,21 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import ROOT, load_config
 from .db import connect, get_meta
+from .store import Store
 
 cfg = load_config()
 conn = connect(cfg.db_path)
-app = FastAPI(title="tradescope")
-app.add_middleware(GZipMiddleware, minimum_size=2000)
+store = Store(cfg.db_path)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    store.warm()  # load the column store in the background so the first page doesn't wait for it
+    yield
+
+
+app = FastAPI(title="tradescope", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=2000, compresslevel=5)
 
 _USER = os.environ.get("APP_USER", "")
 _PASS = os.environ.get("APP_PASSWORD", "")
@@ -52,37 +63,51 @@ def summary():
             "features": cfg.section("features")}
 
 
+def _page(offset: int, limit: int) -> tuple[int, int]:
+    return max(0, offset), max(1, min(limit, 2000))
+
+
+@app.get("/api/overview")
+def overview():
+    """KPIs, histograms and label stats computed over every position and trade on the server."""
+    return JSONResponse(store.get().overview())
+
+
 @app.get("/api/tokens")
-def tokens():
-    return get_meta(conn, "tokens_summary", [])
+def tokens(q: str = "", tape: str = "", sort: str = "first_ts", dir: int = -1, offset: int = 0, limit: int = 200):
+    offset, limit = _page(offset, limit)
+    return JSONResponse(store.get().tokens_page(q, tape, sort, dir < 0, offset, limit))
 
 
 @app.get("/api/trades")
-def trades():
-    syms = _symbols()
-    out = []
-    for mint, data in conn.execute("SELECT mint, data FROM features ORDER BY ts"):
-        d = json.loads(data)
-        d["mint"] = mint
-        d["symbol"] = syms.get(mint, mint[:6])
-        out.append(d)
-    return JSONResponse(out)
+def trades(side: str = "", label: str = "", q: str = "", min: float = 0.0, tape: str = "", sort: str = "ts",
+           dir: int = -1, offset: int = 0, limit: int = 200):
+    offset, limit = _page(offset, limit)
+    return JSONResponse(store.get().trades_page(side, label, q, min, tape, sort, dir < 0, offset, limit))
 
 
-@app.get("/api/positions")
-def positions():
-    return JSONResponse([json.loads(r[0]) for r in conn.execute("SELECT data FROM positions ORDER BY open_ts")])
+@app.get("/api/strategy")
+def strategy(request: Request, cap: int = 40000):
+    """Entries and exit triggers with their indicators, columnar, sampled to `cap` rows each."""
+    cap = max(1000, min(cap, 200000))
+    d = store.get()
+    if "gzip" in request.headers.get("accept-encoding", ""):
+        return Response(d.strategy_gzip(cap), media_type="application/json",
+                        headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
+    return Response(d.strategy_bytes(cap), media_type="application/json")
 
 
-@app.get("/api/paths")
-def paths():
-    """Event-study paths (-120s..+120s) around every position entry and exit trigger."""
-    out = []
-    for tid, kind, label, win, data, mint in conn.execute(
-            "SELECT p.trade_id, p.kind, p.label, p.win, p.data, f.mint FROM paths p JOIN features f ON f.trade_id=p.trade_id"):
-        d = json.loads(data)
-        out.append({"id": tid, "kind": kind, "label": label, "win": win, "mint": mint, **d})
-    return JSONResponse({"span": 120, "step": 5, "rows": out})
+@app.get("/api/event")
+def event(kind: str = "entry", group: str = "all", labels: str = ""):
+    """Event study (-120s..+120s) aggregated on the server; `labels` = JSON thresholds for group=label."""
+    d = store.get()
+    L = dict(d.labels_default or cfg.section("labels"))
+    if labels:
+        try:
+            L.update({k: float(v) for k, v in json.loads(labels).items()})
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(400, "bad labels")
+    return JSONResponse(d.event("exit" if kind == "exit" else "entry", group, L))
 
 
 @app.get("/api/token/{mint}")
@@ -130,27 +155,60 @@ def _csv(rows: list[dict], name: str) -> StreamingResponse:
         for k in r:
             if k not in keys:
                 keys.append(k)
-    buf = io.StringIO()
-    w = csv.DictWriter(buf, fieldnames=keys, extrasaction="ignore")
-    w.writeheader()
-    for r in rows:
-        w.writerow({k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in r.items()})
-    buf.seek(0)
-    return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv",
+    return _csv_stream(iter(rows), keys, name)
+
+
+def _csv_stream(rows, keys: list[str], name: str) -> StreamingResponse:
+    """Write CSV in chunks so a few hundred thousand rows never sit in memory as one string."""
+    def gen():
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=keys, extrasaction="ignore")
+        w.writeheader()
+        for i, r in enumerate(rows, 1):
+            w.writerow({k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in r.items()})
+            if i % 2000 == 0:
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate()
+        yield buf.getvalue()
+    return StreamingResponse(gen(), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="{name}.csv"'})
+
+
+def _json_rows(sql: str, extra=None):
+    """Stream JSON documents from their own connection (the response outlives the request thread)."""
+    c = connect(cfg.db_path)
+    try:
+        for row in c.execute(sql):
+            d = json.loads(row[-1])
+            if extra:
+                d = extra(row, d)
+            yield d
+    finally:
+        c.close()
+
+
+def _keys(sql: str, first: list[str]) -> list[str]:
+    keys = list(first)
+    for (data,) in conn.execute(sql):
+        for k in json.loads(data):
+            if k not in keys:
+                keys.append(k)
+    return keys
 
 
 @app.get("/api/export/{name}.csv")
 def export(name: str, mint: str | None = None):
     if name == "trader_trades":
         syms = _symbols()
-        rows = []
-        for m, data in conn.execute("SELECT mint, data FROM features ORDER BY ts"):
-            d = json.loads(data)
-            rows.append({"mint": m, "symbol": syms.get(m), **d})
-        return _csv(rows, name)
+        keys = _keys("SELECT data FROM features WHERE data NOT LIKE '%\"no_tape\"%' LIMIT 300", ["mint", "symbol"])
+        keys += [k for k in _keys("SELECT data FROM features LIMIT 300", []) if k not in keys]
+        rows = _json_rows("SELECT mint, data FROM features ORDER BY ts",
+                          lambda row, d: {"mint": row[0], "symbol": syms.get(row[0]), **d})
+        return _csv_stream(rows, keys, name)
     if name == "positions":
-        return _csv([json.loads(r[0]) for r in conn.execute("SELECT data FROM positions ORDER BY open_ts")], name)
+        keys = _keys("SELECT data FROM positions LIMIT 300", [])
+        return _csv_stream(_json_rows("SELECT data FROM positions ORDER BY open_ts"), keys, name)
     if name == "tokens":
         return _csv(get_meta(conn, "tokens_summary", []), name)
     if name == "tape" and mint:
