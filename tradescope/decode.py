@@ -77,7 +77,7 @@ def parse_trade_event(data: bytes) -> dict[str, Any] | None:
 
 
 def account_keys(tx: dict[str, Any]) -> list[str]:
-    msg = tx["transaction"]["message"]
+    msg = (tx.get("transaction") or {}).get("message") or {}
     keys = [k if isinstance(k, str) else k.get("pubkey", "") for k in msg.get("accountKeys", [])]
     loaded = (tx.get("meta") or {}).get("loadedAddresses") or {}
     return keys + list(loaded.get("writable") or []) + list(loaded.get("readonly") or [])
@@ -115,7 +115,7 @@ def pump_events(tx: dict[str, Any], keys: list[str]) -> list[dict[str, Any]]:
 
 
 def venue_of(tx: dict[str, Any], keys: list[str]) -> str:
-    msg = tx["transaction"]["message"]
+    msg = (tx.get("transaction") or {}).get("message") or {}
     ids = [ix.get("programIdIndex") for ix in msg.get("instructions") or []]
     for group in (tx.get("meta") or {}).get("innerInstructions") or []:
         ids.extend(ix.get("programIdIndex") for ix in group.get("instructions") or [])
@@ -144,7 +144,7 @@ def decode_swaps(
     if meta.get("err") is not None:
         return []
     keys = account_keys(tx)
-    msg = tx["transaction"]["message"]
+    msg = (tx.get("transaction") or {}).get("message") or {}
     nsig = int((msg.get("header") or {}).get("numRequiredSignatures") or 1)
     signers = set(keys[:nsig])
     payer = keys[0] if keys else ""

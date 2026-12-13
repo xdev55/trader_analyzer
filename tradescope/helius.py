@@ -99,7 +99,7 @@ class Helius:
         options: dict[str, Any] = {
             "transactionDetails": "full",
             "encoding": "json",
-            "maxSupportedTransactionVersion": 0,
+            "maxSupportedTransactionVersion": 1,
             "sortOrder": sort,
             "limit": limit,
             "filters": filters,

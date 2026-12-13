@@ -57,7 +57,7 @@ class Rpc:
         return None
 
     def tx(self, sig: str) -> dict | None:
-        res = self.call("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 0}])
+        res = self.call("getTransaction", [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1}])
         return res if isinstance(res, dict) else None
 
 
